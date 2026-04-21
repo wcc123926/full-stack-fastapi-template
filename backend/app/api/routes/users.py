@@ -31,11 +31,11 @@ router = APIRouter(prefix="/users", tags=["users"])
 
 
 def _apply_filters(
-    statement: select,
+    statement: Any,
     is_superuser: bool | None,
     is_active: bool | None,
     email_keyword: str | None,
-) -> select:
+) -> Any:
     if is_superuser is not None:
         statement = statement.where(User.is_superuser == is_superuser)
     if is_active is not None:
