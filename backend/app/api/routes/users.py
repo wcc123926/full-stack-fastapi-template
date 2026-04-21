@@ -30,6 +30,23 @@ from app.utils import generate_new_account_email, send_email
 router = APIRouter(prefix="/users", tags=["users"])
 
 
+def _apply_filters(
+    statement: Any,
+    is_superuser: bool | None,
+    is_active: bool | None,
+    email_keyword: str | None,
+) -> Any:
+    if is_superuser is not None:
+        statement = statement.where(User.is_superuser == is_superuser)
+    if is_active is not None:
+        statement = statement.where(User.is_active == is_active)
+    if email_keyword:
+        statement = statement.where(
+            func.lower(User.email).contains(func.lower(email_keyword))
+        )
+    return statement
+
+
 @router.get(
     "/",
     dependencies=[Depends(get_current_active_superuser)],
@@ -37,63 +54,67 @@ router = APIRouter(prefix="/users", tags=["users"])
 )
 def read_users(
     session: SessionDep,
-    page: int = Query(1, ge=1, description="当前页码，从1开始"),
-    page_size: int = Query(100, ge=1, le=1000, description="每页数量，最大1000"),
-    is_superuser: bool | None = Query(None, description="角色筛选：True=仅超级用户，False=仅普通用户，None=全部"),
-    is_active: bool | None = Query(None, description="启用状态筛选：True=仅启用，False=仅禁用，None=全部"),
-    email_keyword: str | None = Query(None, description="邮箱关键词搜索，不区分大小写"),
+    page: int | None = Query(None, ge=1, description="当前页码，从1开始（优先使用此参数）"),
+    page_size: int | None = Query(None, ge=1, le=1000, description="每页数量，最大1000（优先使用此参数）"),
+    skip: int | None = Query(None, ge=0, description="跳过的记录数（已弃用，使用page/page_size替代）"),
+    limit: int | None = Query(None, ge=1, le=1000, description="返回的最大记录数（已弃用，使用page/page_size替代）"),
+    is_superuser: bool | None = Query(None, description="角色筛选：True=仅超级用户，False=仅普通用户，不填=全部用户"),
+    is_active: bool | None = Query(None, description="启用状态筛选：True=仅启用用户，False=仅禁用用户，不填=全部状态"),
+    email_keyword: str | None = Query(None, description="邮箱关键词搜索，不区分大小写，模糊匹配"),
 ) -> Any:
     """
-    Retrieve users with filtering, search, and pagination.
+    Retrieve users with optional filtering, search, and pagination.
+    
+    - 支持按角色筛选（超级用户/普通用户）
+    - 支持按启用状态筛选（启用/禁用）
+    - 支持邮箱关键词模糊搜索
+    - 支持分页（page/page_size 优先，skip/limit 向后兼容）
+    - 返回完整的分页元数据
     """
+    if page is not None and page_size is not None:
+        effective_page = page
+        effective_page_size = page_size
+    elif skip is not None and limit is not None:
+        effective_page = (skip // limit) + 1
+        effective_page_size = limit
+    elif page is not None:
+        effective_page = page
+        effective_page_size = 100
+    elif skip is not None:
+        effective_page = (skip // 100) + 1 if 100 > 0 else 1
+        effective_page_size = 100
+    else:
+        effective_page = 1
+        effective_page_size = 100
+
+    effective_page_size = min(effective_page_size, 1000)
+
     total_statement = select(func.count()).select_from(User)
     total = session.exec(total_statement).one()
 
-    filtered_statement = select(func.count()).select_from(User)
+    filtered_base = select(User)
+    filtered_base = _apply_filters(filtered_base, is_superuser, is_active, email_keyword)
 
-    if is_superuser is not None:
-        filtered_statement = filtered_statement.where(User.is_superuser == is_superuser)
+    filtered_count_statement = select(func.count()).select_from(filtered_base.subquery())
+    filtered_count = session.exec(filtered_count_statement).one()
 
-    if is_active is not None:
-        filtered_statement = filtered_statement.where(User.is_active == is_active)
+    total_pages = math.ceil(filtered_count / effective_page_size) if effective_page_size > 0 else 0
 
-    if email_keyword:
-        filtered_statement = filtered_statement.where(
-            func.lower(User.email).contains(func.lower(email_keyword))
-        )
+    data_statement = filtered_base.order_by(col(User.created_at).desc())
 
-    filtered_count = session.exec(filtered_statement).one()
-
-    data_statement = select(User)
-
-    if is_superuser is not None:
-        data_statement = data_statement.where(User.is_superuser == is_superuser)
-
-    if is_active is not None:
-        data_statement = data_statement.where(User.is_active == is_active)
-
-    if email_keyword:
-        data_statement = data_statement.where(
-            func.lower(User.email).contains(func.lower(email_keyword))
-        )
-
-    data_statement = data_statement.order_by(col(User.created_at).desc())
-
-    offset = (page - 1) * page_size
-    data_statement = data_statement.offset(offset).limit(page_size)
+    offset = (effective_page - 1) * effective_page_size
+    data_statement = data_statement.offset(offset).limit(effective_page_size)
 
     users = session.exec(data_statement).all()
 
     users_public = [UserPublic.model_validate(user) for user in users]
 
-    total_pages = math.ceil(filtered_count / page_size) if page_size > 0 else 0
-
     return UsersPublic(
         data=users_public,
         total=total,
         filtered_count=filtered_count,
-        page=page,
-        page_size=page_size,
+        page=effective_page,
+        page_size=effective_page_size,
         total_pages=total_pages,
     )
 
