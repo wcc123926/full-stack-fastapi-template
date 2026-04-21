@@ -64,7 +64,11 @@ class UserPublic(UserBase):
 
 class UsersPublic(SQLModel):
     data: list[UserPublic]
-    count: int
+    total: int
+    filtered_count: int
+    page: int
+    page_size: int
+    total_pages: int
 
 
 # Shared properties

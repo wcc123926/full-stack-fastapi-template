@@ -1,7 +1,8 @@
 import uuid
+import math
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import col, delete, func, select
 
 from app import crud
@@ -34,21 +35,67 @@ router = APIRouter(prefix="/users", tags=["users"])
     dependencies=[Depends(get_current_active_superuser)],
     response_model=UsersPublic,
 )
-def read_users(session: SessionDep, skip: int = 0, limit: int = 100) -> Any:
+def read_users(
+    session: SessionDep,
+    page: int = Query(1, ge=1, description="当前页码，从1开始"),
+    page_size: int = Query(100, ge=1, le=1000, description="每页数量，最大1000"),
+    is_superuser: bool | None = Query(None, description="角色筛选：True=仅超级用户，False=仅普通用户，None=全部"),
+    is_active: bool | None = Query(None, description="启用状态筛选：True=仅启用，False=仅禁用，None=全部"),
+    email_keyword: str | None = Query(None, description="邮箱关键词搜索，不区分大小写"),
+) -> Any:
     """
-    Retrieve users.
+    Retrieve users with filtering, search, and pagination.
     """
+    total_statement = select(func.count()).select_from(User)
+    total = session.exec(total_statement).one()
 
-    count_statement = select(func.count()).select_from(User)
-    count = session.exec(count_statement).one()
+    filtered_statement = select(func.count()).select_from(User)
 
-    statement = (
-        select(User).order_by(col(User.created_at).desc()).offset(skip).limit(limit)
-    )
-    users = session.exec(statement).all()
+    if is_superuser is not None:
+        filtered_statement = filtered_statement.where(User.is_superuser == is_superuser)
+
+    if is_active is not None:
+        filtered_statement = filtered_statement.where(User.is_active == is_active)
+
+    if email_keyword:
+        filtered_statement = filtered_statement.where(
+            func.lower(User.email).contains(func.lower(email_keyword))
+        )
+
+    filtered_count = session.exec(filtered_statement).one()
+
+    data_statement = select(User)
+
+    if is_superuser is not None:
+        data_statement = data_statement.where(User.is_superuser == is_superuser)
+
+    if is_active is not None:
+        data_statement = data_statement.where(User.is_active == is_active)
+
+    if email_keyword:
+        data_statement = data_statement.where(
+            func.lower(User.email).contains(func.lower(email_keyword))
+        )
+
+    data_statement = data_statement.order_by(col(User.created_at).desc())
+
+    offset = (page - 1) * page_size
+    data_statement = data_statement.offset(offset).limit(page_size)
+
+    users = session.exec(data_statement).all()
 
     users_public = [UserPublic.model_validate(user) for user in users]
-    return UsersPublic(data=users_public, count=count)
+
+    total_pages = math.ceil(filtered_count / page_size) if page_size > 0 else 0
+
+    return UsersPublic(
+        data=users_public,
+        total=total,
+        filtered_count=filtered_count,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
 
 
 @router.post(
