@@ -202,8 +202,67 @@ def test_retrieve_users_basic(
     assert all_users["page"] == 1
     assert all_users["page_size"] == 100
     assert all_users["total"] >= all_users["filtered_count"]
+    assert all_users["total_pages"] >= 1
     for item in all_users["data"]:
         assert "email" in item
+        assert "id" in item
+        assert "is_active" in item
+        assert "is_superuser" in item
+
+
+def test_retrieve_users_backward_compatible_skip_limit(
+    client: TestClient, superuser_token_headers: dict[str, str], db: Session
+) -> None:
+    for i in range(10):
+        user = UserCreate(
+            email=f"compat_{i}_{random_lower_string()[:5]}@example.com",
+            password=random_lower_string(),
+        )
+        crud.create_user(session=db, user_create=user)
+
+    r_skip_limit = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"skip": 0, "limit": 5},
+    )
+    assert r_skip_limit.status_code == 200
+    data = r_skip_limit.json()
+    assert data["page"] == 1
+    assert data["page_size"] == 5
+    assert len(data["data"]) == 5
+
+    r_skip_5 = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"skip": 5, "limit": 5},
+    )
+    assert r_skip_5.status_code == 200
+    data2 = r_skip_5.json()
+    assert data2["page"] == 2
+    assert data2["page_size"] == 5
+
+    page1_ids = [u["id"] for u in data["data"]]
+    page2_ids = [u["id"] for u in data2["data"]]
+    assert len(set(page1_ids) & set(page2_ids)) == 0
+
+
+def test_retrieve_users_new_params_take_precedence(
+    client: TestClient, superuser_token_headers: dict[str, str], db: Session
+) -> None:
+    r = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={
+            "page": 2,
+            "page_size": 10,
+            "skip": 100,
+            "limit": 50,
+        },
+    )
+    assert r.status_code == 200
+    data = r.json()
+    assert data["page"] == 2
+    assert data["page_size"] == 10
 
 
 def test_retrieve_users_filter_by_superuser(
@@ -441,6 +500,182 @@ def test_retrieve_users_invalid_pagination_params(
         params={"page_size": 1001},
     )
     assert r_page_size_too_large.status_code == 422
+
+    r_invalid_skip = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"skip": -1},
+    )
+    assert r_invalid_skip.status_code == 422
+
+    r_invalid_limit = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"limit": 0},
+    )
+    assert r_invalid_limit.status_code == 422
+
+
+def test_retrieve_users_page_exceeds_total_pages(
+    client: TestClient, superuser_token_headers: dict[str, str], db: Session
+) -> None:
+    unique_tag = random_lower_string()[:8]
+    for i in range(7):
+        user = UserCreate(
+            email=f"page_boundary_{unique_tag}_{i}@example.com",
+            password=random_lower_string(),
+        )
+        crud.create_user(session=db, user_create=user)
+
+    r_page1 = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"page": 1, "page_size": 5, "email_keyword": unique_tag},
+    )
+    assert r_page1.status_code == 200
+    page1_data = r_page1.json()
+    assert page1_data["filtered_count"] == 7
+    assert page1_data["total_pages"] == 2
+    assert len(page1_data["data"]) == 5
+
+    r_page2 = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"page": 2, "page_size": 5, "email_keyword": unique_tag},
+    )
+    assert r_page2.status_code == 200
+    page2_data = r_page2.json()
+    assert page2_data["page"] == 2
+    assert len(page2_data["data"]) == 2
+
+    r_page3 = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"page": 3, "page_size": 5, "email_keyword": unique_tag},
+    )
+    assert r_page3.status_code == 200
+    page3_data = r_page3.json()
+    assert page3_data["page"] == 3
+    assert page3_data["data"] == []
+    assert page3_data["filtered_count"] == 7
+    assert page3_data["total_pages"] == 2
+
+
+def test_retrieve_users_filter_combination_edge_cases(
+    client: TestClient, superuser_token_headers: dict[str, str], db: Session
+) -> None:
+    unique_tag = random_lower_string()[:8]
+
+    user1 = UserCreate(
+        email=f"edge_{unique_tag}_active_super@example.com",
+        password=random_lower_string(),
+        is_superuser=True,
+        is_active=True,
+    )
+    crud.create_user(session=db, user_create=user1)
+
+    user2 = UserCreate(
+        email=f"edge_{unique_tag}_inactive_super@example.com",
+        password=random_lower_string(),
+        is_superuser=True,
+        is_active=False,
+    )
+    crud.create_user(session=db, user_create=user2)
+
+    user3 = UserCreate(
+        email=f"edge_{unique_tag}_active_normal@example.com",
+        password=random_lower_string(),
+        is_superuser=False,
+        is_active=True,
+    )
+    crud.create_user(session=db, user_create=user3)
+
+    r_all = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"email_keyword": unique_tag},
+    )
+    assert r_all.status_code == 200
+    assert r_all.json()["filtered_count"] == 3
+
+    r_super_active = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={
+            "email_keyword": unique_tag,
+            "is_superuser": "true",
+            "is_active": "true",
+        },
+    )
+    assert r_super_active.status_code == 200
+    assert r_super_active.json()["filtered_count"] == 1
+    assert "active_super" in r_super_active.json()["data"][0]["email"]
+
+    r_normal_inactive = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={
+            "email_keyword": unique_tag,
+            "is_superuser": "false",
+            "is_active": "false",
+        },
+    )
+    assert r_normal_inactive.status_code == 200
+    assert r_normal_inactive.json()["filtered_count"] == 0
+    assert r_normal_inactive.json()["data"] == []
+
+    r_normal_only = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={
+            "email_keyword": unique_tag,
+            "is_superuser": "false",
+        },
+    )
+    assert r_normal_only.status_code == 200
+    assert r_normal_only.json()["filtered_count"] == 1
+
+
+def test_retrieve_users_consistent_response_structure(
+    client: TestClient, superuser_token_headers: dict[str, str], db: Session
+) -> None:
+    r_with_data = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"page": 1, "page_size": 10},
+    )
+    assert r_with_data.status_code == 200
+    data1 = r_with_data.json()
+
+    expected_fields = {"data", "total", "filtered_count", "page", "page_size", "total_pages"}
+    assert set(data1.keys()) == expected_fields
+
+    assert isinstance(data1["data"], list)
+    assert isinstance(data1["total"], int)
+    assert isinstance(data1["filtered_count"], int)
+    assert isinstance(data1["page"], int)
+    assert isinstance(data1["page_size"], int)
+    assert isinstance(data1["total_pages"], int)
+
+    assert data1["total"] >= data1["filtered_count"]
+    assert data1["page"] >= 1
+    assert 1 <= data1["page_size"] <= 1000
+    assert data1["total_pages"] >= 0
+
+    nonexistent = f"nonexistent_{random_lower_string()[:20]}"
+    r_empty = client.get(
+        f"{settings.API_V1_STR}/users/",
+        headers=superuser_token_headers,
+        params={"email_keyword": nonexistent, "page": 1, "page_size": 10},
+    )
+    assert r_empty.status_code == 200
+    data2 = r_empty.json()
+
+    assert set(data2.keys()) == expected_fields
+    assert data2["data"] == []
+    assert data2["filtered_count"] == 0
+    assert data2["total_pages"] == 0
+    assert data2["total"] >= 0
 
 
 def test_retrieve_users_as_normal_user_forbidden(
